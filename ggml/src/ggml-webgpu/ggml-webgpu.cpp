@@ -289,6 +289,8 @@ struct webgpu_context_struct {
     wgpu::Buffer                            profile_timestamp_host_buf;
     wgpu::QuerySet                          profile_timestamp_query_set;
     uint32_t                                profile_timestamp_query_count = 0;
+    uint32_t                                profile_graphs                = 0;
+    int                                     profile_last_nodes            = 0;
 #endif
 
     ~webgpu_context_struct() {
@@ -738,11 +740,13 @@ static void ggml_backend_webgpu_report_gpu_profile(const webgpu_context & ctx, c
     if (ctx->shader_gpu_time_ms.empty()) {
         return;
     }
+    const int last_nodes = ctx->profile_last_nodes;
     double total_gpu = 0.0;
     for (const auto & kv : ctx->shader_gpu_time_ms) {
         total_gpu += kv.second;
     }
-    GGML_LOG_INFO("[ggml_webgpu gpu profile %s] pipelines=%llu gpu_total=%.1f ms\n", when,
+    GGML_LOG_INFO("[ggml_webgpu gpu profile %s] graphs=%llu last_nodes=%d pipelines=%llu gpu_total=%.1f ms\n", when,
+                  (unsigned long long) ctx->profile_graphs, last_nodes,
                   (unsigned long long) ctx->shader_gpu_time_ms.size(), total_gpu);
     std::vector<std::pair<std::string, double>> rows(ctx->shader_gpu_time_ms.begin(), ctx->shader_gpu_time_ms.end());
     std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second > b.second; });
@@ -3377,6 +3381,10 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
 
     WEBGPU_CPU_PROFILE_TOTAL_START(graph_compute);
 
+#if defined(GGML_WEBGPU_GPU_PROFILE)
+    ctx->profile_graphs++;
+    ctx->profile_last_nodes = cgraph->n_nodes;
+#endif
 #ifdef GGML_WEBGPU_OP_PROFILE
     ctx->global_ctx->op_profile_graphs++;
 #endif
@@ -3489,10 +3497,10 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
         ggml_backend_webgpu_report_op_profile(ctx->global_ctx, "periodic");
     }
 #endif
-#if defined(GGML_WEBGPU_GPU_PROFILE) && defined(GGML_WEBGPU_OP_PROFILE)
-    if (ctx->global_ctx->op_profile_graphs % 5 == 0) {
-        ggml_backend_webgpu_report_gpu_profile(ctx, "periodic");
-    }
+#ifdef GGML_WEBGPU_GPU_PROFILE
+    // Every graph: the vision tower owns its own context, so five-graph buckets
+    // would almost never line up with a single image encode.
+    ggml_backend_webgpu_report_gpu_profile(ctx, "periodic");
 #endif
 
     return GGML_STATUS_SUCCESS;
