@@ -723,9 +723,10 @@ static void ggml_backend_webgpu_report_op_profile(const webgpu_global_context & 
     std::sort(rows.begin(), rows.end(),
               [](const auto & a, const auto & b) { return a.second.cpu_ms > b.second.cpu_ms; });
     for (const auto & kv : rows) {
-        GGML_LOG_INFO("ggml_webgpu: %-20s n=%-6llu kernels=%-6llu cpu=%8.1f ms (%5.1f%%)\n", kv.first.c_str(),
+        GGML_LOG_INFO("ggml_webgpu: %-20s n=%-6llu kernels=%-6llu cpu=%8.1f ms (%5.1f%%) avg=%7.3f ms/op\n", kv.first.c_str(),
                       (unsigned long long) kv.second.count, (unsigned long long) kv.second.kernels, kv.second.cpu_ms,
-                      total_cpu > 0.0 ? kv.second.cpu_ms / total_cpu * 100.0 : 0.0);
+                      total_cpu > 0.0 ? kv.second.cpu_ms / total_cpu * 100.0 : 0.0,
+                      kv.second.count > 0 ? kv.second.cpu_ms / (double) kv.second.count : 0.0);
     }
 }
 #endif
@@ -3462,7 +3463,7 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
 #ifdef GGML_WEBGPU_OP_PROFILE
     // Also dump periodically so the numbers survive a session that never frees
     // the backend (the browser keeps the device alive across reloads).
-    if (ctx->global_ctx->op_profile_graphs % 25 == 0) {
+    if (ctx->global_ctx->op_profile_graphs % 5 == 0) {
         ggml_backend_webgpu_report_op_profile(ctx->global_ctx, "periodic");
     }
 #endif
