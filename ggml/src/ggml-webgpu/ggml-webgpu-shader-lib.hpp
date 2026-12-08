@@ -34,6 +34,16 @@
 #define WEBGPU_MUL_MAT_REG_TILE_K_FLOAT 8
 #define WEBGPU_MUL_MAT_REG_TILE_K_QUANT 32
 
+// Float (f32/f16/bf16) register tiles. Quant sources spend most of the inner
+// loop dequantising, so their 4x4 tiles keep the register count low; plain
+// float sources only pay for shared-memory loads, and the wider 8x8 tiles with
+// a deeper K step cut those loads and barriers by roughly four times.
+#define WEBGPU_MUL_MAT_REG_FLOAT_TILE_M    8
+#define WEBGPU_MUL_MAT_REG_FLOAT_TILE_N    8
+#define WEBGPU_MUL_MAT_REG_FLOAT_WG_SIZE_M 16
+#define WEBGPU_MUL_MAT_REG_FLOAT_WG_SIZE_N 8
+#define WEBGPU_MUL_MAT_REG_FLOAT_TILE_K    32
+
 // Subgroup matrix parameters
 // The number of subgroups in the M dimension
 #define WEBGPU_MUL_MAT_SUBGROUP_M            2
@@ -2128,18 +2138,27 @@ class ggml_webgpu_shader_lib {
         // VEC/SCALAR controls
         defines.push_back(key.vectorized ? "VEC" : "SCALAR");
 
-        const bool is_quant = ggml_is_quantized(context.src0->type);
+        const bool is_quant    = ggml_is_quantized(context.src0->type);
+        const bool float_tiles = !is_quant && !key.use_subgroup_matrix;
+        const uint32_t tile_m  = float_tiles ? WEBGPU_MUL_MAT_REG_FLOAT_TILE_M : WEBGPU_MUL_MAT_TILE_M;
+        const uint32_t tile_n  = float_tiles ? WEBGPU_MUL_MAT_REG_FLOAT_TILE_N : WEBGPU_MUL_MAT_TILE_N;
+        const uint32_t wg_size_m =
+            float_tiles ? WEBGPU_MUL_MAT_REG_FLOAT_WG_SIZE_M : WEBGPU_MUL_MAT_WG_SIZE_M;
+        const uint32_t wg_size_n =
+            float_tiles ? WEBGPU_MUL_MAT_REG_FLOAT_WG_SIZE_N : WEBGPU_MUL_MAT_WG_SIZE_N;
 
         uint32_t tile_k;
         if (key.use_subgroup_matrix) {
             tile_k = is_quant ? WEBGPU_MUL_MAT_SUBGROUP_TILE_K_QUANT : WEBGPU_MUL_MAT_SUBGROUP_TILE_K_FLOAT;
+        } else if (float_tiles) {
+            tile_k = WEBGPU_MUL_MAT_REG_FLOAT_TILE_K;
         } else {
             tile_k = is_quant ? WEBGPU_MUL_MAT_REG_TILE_K_QUANT : WEBGPU_MUL_MAT_REG_TILE_K_FLOAT;
         }
 
         // Tiles
-        defines.push_back("TILE_M=" + std::to_string(WEBGPU_MUL_MAT_TILE_M) + "u");
-        defines.push_back("TILE_N=" + std::to_string(WEBGPU_MUL_MAT_TILE_N) + "u");
+        defines.push_back("TILE_M=" + std::to_string(tile_m) + "u");
+        defines.push_back("TILE_N=" + std::to_string(tile_n) + "u");
 
         // Subgroup matrix specifics
         if (key.use_subgroup_matrix) {
@@ -2161,8 +2180,8 @@ class ggml_webgpu_shader_lib {
         }
 
         if (!key.use_subgroup_matrix) {
-            defines.push_back("WORKGROUP_SIZE_M=" + std::to_string(WEBGPU_MUL_MAT_WG_SIZE_M) + "u");
-            defines.push_back("WORKGROUP_SIZE_N=" + std::to_string(WEBGPU_MUL_MAT_WG_SIZE_N) + "u");
+            defines.push_back("WORKGROUP_SIZE_M=" + std::to_string(wg_size_m) + "u");
+            defines.push_back("WORKGROUP_SIZE_N=" + std::to_string(wg_size_n) + "u");
             defines.push_back("TILE_K=" + std::to_string(tile_k) + "u");
         }
 
@@ -2170,8 +2189,8 @@ class ggml_webgpu_shader_lib {
 
         auto decisions                 = std::make_shared<ggml_webgpu_mul_mat_shader_decisions>();
         decisions->tile_k              = tile_k;
-        decisions->tile_m              = WEBGPU_MUL_MAT_TILE_M;
-        decisions->tile_n              = WEBGPU_MUL_MAT_TILE_N;
+        decisions->tile_m              = tile_m;
+        decisions->tile_n              = tile_n;
         decisions->use_subgroup_matrix = key.use_subgroup_matrix;
         if (key.use_subgroup_matrix) {
             decisions->subgroup_m        = WEBGPU_MUL_MAT_SUBGROUP_M;
@@ -2180,9 +2199,9 @@ class ggml_webgpu_shader_lib {
             decisions->subgroup_matrix_n = WEBGPU_MUL_MAT_SUBGROUP_MATRIX_N;
             decisions->wg_size           = context.max_subgroup_size;
         } else {
-            decisions->wg_size_m       = WEBGPU_MUL_MAT_WG_SIZE_M;
-            decisions->wg_size_n       = WEBGPU_MUL_MAT_WG_SIZE_N;
-            decisions->wg_size         = WEBGPU_MUL_MAT_WG_SIZE_M * WEBGPU_MUL_MAT_WG_SIZE_N;
+            decisions->wg_size_m       = wg_size_m;
+            decisions->wg_size_n       = wg_size_n;
+            decisions->wg_size         = wg_size_m * wg_size_n;
             decisions->mul_mat_wg_size = WEBGPU_MUL_MAT_WG_SIZE;
         }
 
