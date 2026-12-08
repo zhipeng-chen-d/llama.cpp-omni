@@ -76,5 +76,10 @@ if (GGML_WEBGPU_GPU_PROFILE)
     target_compile_definitions(ggml-webgpu PRIVATE GGML_WEBGPU_GPU_PROFILE=1)
 endif()
 
+# Per-op CPU encode timings, cheap enough to leave in a throwaway profiling build.
+if (GGML_WEBGPU_OP_PROFILE)
+    target_compile_definitions(ggml-webgpu PRIVATE GGML_WEBGPU_OP_PROFILE=1)
+endif()
+
 target_include_directories(ggml-webgpu PRIVATE ${SHADER_OUTPUT_DIR})
 target_link_libraries(ggml-webgpu PRIVATE ${DawnWebGPU_TARGET})

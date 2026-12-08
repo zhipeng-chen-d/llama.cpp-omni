@@ -20,10 +20,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#ifdef GGML_WEBGPU_OP_PROFILE
+#    include <algorithm>
+#    include <chrono>
+#    include <unordered_map>
+#endif
 #ifdef GGML_WEBGPU_GPU_PROFILE
 #    include <iomanip>
 #endif
-#if defined(GGML_WEBGPU_DEBUG) || defined(GGML_WEBGPU_CPU_PROFILE) || defined(GGML_WEBGPU_GPU_PROFILE)
+#if defined(GGML_WEBGPU_DEBUG) || defined(GGML_WEBGPU_CPU_PROFILE) || defined(GGML_WEBGPU_GPU_PROFILE) || \
+    defined(GGML_WEBGPU_OP_PROFILE)
 #    include <iostream>
 #endif
 #include <memory>
@@ -217,6 +223,23 @@ struct webgpu_global_context_struct {
 #ifdef GGML_WEBGPU_DEBUG
     wgpu::Buffer debug_host_buf;
     wgpu::Buffer debug_dev_buf;
+#endif
+
+#ifdef GGML_WEBGPU_OP_PROFILE
+    // Per-op CPU side cost of encoding a node (bind groups, params, pipeline
+    // lookup). The shader types live here so we can tell whether a slow graph
+    // is bound by host encoding or by the GPU itself.
+    struct op_profile_entry {
+        uint64_t count   = 0;
+        uint64_t kernels = 0;
+        double   cpu_ms  = 0.0;
+    };
+    std::unordered_map<std::string, op_profile_entry> op_profile;
+    uint64_t                                          op_profile_graphs  = 0;
+    uint64_t                                          op_profile_nodes   = 0;
+    uint64_t                                          op_profile_submits = 0;
+    uint64_t                                          op_profile_waits   = 0;
+    double                                            op_profile_submit_ms = 0.0;
 #endif
 
     ~webgpu_global_context_struct() {
@@ -484,6 +507,10 @@ static void ggml_backend_webgpu_wait_queue(webgpu_global_context & ctx) {
     wgpu::QueueWorkDoneStatus callback_status = wgpu::QueueWorkDoneStatus::Error;
     std::string               callback_message;
 
+#ifdef GGML_WEBGPU_OP_PROFILE
+    const auto profile_wait_start = std::chrono::high_resolution_clock::now();
+#endif
+
     const wgpu::WaitStatus wait_status = ctx->instance.WaitAny(
         ctx->queue.OnSubmittedWorkDone(
             wgpu::CallbackMode::AllowSpontaneous,
@@ -495,6 +522,12 @@ static void ggml_backend_webgpu_wait_queue(webgpu_global_context & ctx) {
 
     ggml_backend_webgpu_check_wait_status(wait_status, callback_status, wgpu::QueueWorkDoneStatus::Success,
                                           "Queue wait", "Queue work", callback_message.c_str());
+
+#ifdef GGML_WEBGPU_OP_PROFILE
+    ctx->op_profile_waits++;
+    ctx->op_profile_submit_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - profile_wait_start).count();
+#endif
 }
 
 static void ggml_backend_webgpu_map_buffer(webgpu_global_context & ctx,
@@ -527,6 +560,10 @@ static void ggml_backend_webgpu_submit_commands(webgpu_context &          ctx,
 
     ctx->global_ctx->queue.Submit(1, &commands);
     num_inflight_batches++;
+
+#ifdef GGML_WEBGPU_OP_PROFILE
+    ctx->global_ctx->op_profile_submits++;
+#endif
 }
 
 #ifdef GGML_WEBGPU_DEBUG
@@ -669,6 +706,30 @@ static void ggml_backend_webgpu_buffer_memset(webgpu_global_context & ctx,
 
 /** End WebGPU Actions */
 
+#ifdef GGML_WEBGPU_OP_PROFILE
+// Cumulative per-op view of where the host spends its time encoding a graph.
+static void ggml_backend_webgpu_report_op_profile(const webgpu_global_context & gc, const char * when) {
+    double total_cpu = 0.0;
+    for (const auto & kv : gc->op_profile) {
+        total_cpu += kv.second.cpu_ms;
+    }
+    GGML_LOG_INFO("[ggml_webgpu op profile %s] graphs=%llu nodes=%llu submits=%llu waits=%llu encode_total=%.1f ms "
+                  "wait_total=%.1f ms\n",
+                  when, (unsigned long long) gc->op_profile_graphs, (unsigned long long) gc->op_profile_nodes,
+                  (unsigned long long) gc->op_profile_submits, (unsigned long long) gc->op_profile_waits, total_cpu,
+                  gc->op_profile_submit_ms);
+    std::vector<std::pair<std::string, webgpu_global_context_struct::op_profile_entry>> rows(gc->op_profile.begin(),
+                                                                                            gc->op_profile.end());
+    std::sort(rows.begin(), rows.end(),
+              [](const auto & a, const auto & b) { return a.second.cpu_ms > b.second.cpu_ms; });
+    for (const auto & kv : rows) {
+        GGML_LOG_INFO("ggml_webgpu: %-20s n=%-6llu kernels=%-6llu cpu=%8.1f ms (%5.1f%%)\n", kv.first.c_str(),
+                      (unsigned long long) kv.second.count, (unsigned long long) kv.second.kernels, kv.second.cpu_ms,
+                      total_cpu > 0.0 ? kv.second.cpu_ms / total_cpu * 100.0 : 0.0);
+    }
+}
+#endif
+
 /** GGML Backend Interface */
 
 static const char * ggml_backend_webgpu_name(ggml_backend_t backend) {
@@ -699,6 +760,10 @@ static void ggml_backend_webgpu_free(ggml_backend_t backend) {
         double pct = (total_cpu > 0.0) ? (kv.second / total_cpu * 100.0) : 0.0;
         std::cout << "ggml_webgpu:  " << kv.first << ": " << kv.second << " ms (" << pct << "%)\n";
     }
+#endif
+
+#ifdef GGML_WEBGPU_OP_PROFILE
+    ggml_backend_webgpu_report_op_profile(ctx->webgpu_ctx->global_ctx, "free");
 #endif
 
 #ifdef GGML_WEBGPU_GPU_PROFILE
@@ -1602,6 +1667,7 @@ static webgpu_encoded_op ggml_webgpu_mul_mat(webgpu_context & ctx,
     shader_lib_ctx.src1                     = src1;
     shader_lib_ctx.dst                      = dst;
     shader_lib_ctx.max_wg_size              = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+    shader_lib_ctx.src0_misalignment        = ggml_webgpu_tensor_misalignment(ctx, src0);
     shader_lib_ctx.supports_subgroups       = ctx->global_ctx->capabilities.supports_subgroups;
     shader_lib_ctx.supports_subgroup_matrix = ctx->global_ctx->capabilities.supports_subgroup_matrix;
     shader_lib_ctx.sg_mat_m                 = ctx->global_ctx->capabilities.sg_mat_m;
@@ -3288,6 +3354,10 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
 
     WEBGPU_CPU_PROFILE_TOTAL_START(graph_compute);
 
+#ifdef GGML_WEBGPU_OP_PROFILE
+    ctx->global_ctx->op_profile_graphs++;
+#endif
+
     std::vector<webgpu_encoded_op> commands;
 
     uint32_t num_batched_kernels  = 0;
@@ -3310,7 +3380,23 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
         if (cgraph->nodes[node_idx]->op == GGML_OP_SET_ROWS) {
             contains_set_rows = true;
         }
-        if (auto cmd = ggml_webgpu_encode(ctx, cgraph, node_idx, num_encoded_ops)) {
+#ifdef GGML_WEBGPU_OP_PROFILE
+        const auto profile_op_start = std::chrono::high_resolution_clock::now();
+        auto       cmd              = ggml_webgpu_encode(ctx, cgraph, node_idx, num_encoded_ops);
+        const auto profile_op_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - profile_op_start)
+                .count();
+        auto & profile_entry = ctx->global_ctx->op_profile[ggml_op_name(cgraph->nodes[node_idx]->op)];
+        profile_entry.count++;
+        profile_entry.cpu_ms += profile_op_ms;
+        if (cmd) {
+            profile_entry.kernels += cmd.value().num_kernels;
+        }
+        ctx->global_ctx->op_profile_nodes++;
+#else
+        auto cmd = ggml_webgpu_encode(ctx, cgraph, node_idx, num_encoded_ops);
+#endif
+        if (cmd) {
             commands.push_back(*cmd);
             num_batched_kernels += cmd.value().num_kernels;
 #ifdef GGML_WEBGPU_GPU_PROFILE
@@ -3372,6 +3458,15 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
     }
 
     WEBGPU_CPU_PROFILE_TOTAL_END(graph_compute, ctx->global_ctx);
+
+#ifdef GGML_WEBGPU_OP_PROFILE
+    // Also dump periodically so the numbers survive a session that never frees
+    // the backend (the browser keeps the device alive across reloads).
+    if (ctx->global_ctx->op_profile_graphs % 25 == 0) {
+        ggml_backend_webgpu_report_op_profile(ctx->global_ctx, "periodic");
+    }
+#endif
+
     return GGML_STATUS_SUCCESS;
 }
 
@@ -4038,6 +4133,11 @@ static webgpu_context initialize_webgpu_context(ggml_backend_dev_t dev) {
     ggml_webgpu_create_buffer(webgpu_ctx->global_ctx->device, webgpu_ctx->set_rows_host_error_buf,
                               WEBGPU_SET_ROWS_ERROR_BUF_SIZE_BYTES,
                               wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead, "set_rows_host_error_buf");
+
+#ifdef GGML_WEBGPU_OP_PROFILE
+    GGML_LOG_INFO("%s: per-op CPU encode profiling enabled, summary prints when the backend is freed\n",
+                  __func__);
+#endif
 
 #ifdef GGML_WEBGPU_GPU_PROFILE
     webgpu_ctx->batch_compute_passes = false;

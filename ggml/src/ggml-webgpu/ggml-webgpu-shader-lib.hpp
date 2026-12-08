@@ -86,6 +86,8 @@ struct ggml_webgpu_shader_lib_context {
 
     uint32_t max_wg_size;
     size_t   wg_mem_limit_bytes       = 0;
+    // left over alignment of src0, in bytes (params carry it divided by the type size)
+    size_t   src0_misalignment        = 0;
     bool     supports_subgroups       = false;
     bool     supports_subgroup_matrix = false;
     uint32_t sg_mat_m                 = 0;
@@ -2020,7 +2022,11 @@ class ggml_webgpu_shader_lib {
         ggml_webgpu_mul_mat_pipeline_key key = {};
         key.src0_type                        = context.src0->type;
         key.src1_type                        = context.src1->type;
+        // bf16 is loaded as u32 words holding two values, so the vectorized
+        // path needs the row start to stay word aligned.
+        const bool bf16_vec_aligned = context.src0->type != GGML_TYPE_BF16 || context.src0_misalignment % 8 == 0;
         key.vectorized                       = (context.src0->ne[0] % 4 == 0 && context.dst->ne[0] % 4 == 0 &&
+                          bf16_vec_aligned &&
                           (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16 ||
                            context.src0->type == GGML_TYPE_BF16)) ?
                                                    1 :
@@ -2071,8 +2077,7 @@ class ggml_webgpu_shader_lib {
                 break;
             case GGML_TYPE_BF16:
                 // Read as u32 words; the shader widens each half with a shift.
-                // Not vectorized, so VEC_SIZE is 1 and the word index is
-                // src0_idx / 2.
+                // VEC_SIZE 4 rounds that up to two words per step.
                 defines.push_back("SRC0_INNER_TYPE=u32");
                 defines.push_back("TYPE_BF16");
                 defines.push_back("FLOAT");
