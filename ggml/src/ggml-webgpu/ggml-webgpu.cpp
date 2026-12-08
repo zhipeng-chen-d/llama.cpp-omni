@@ -731,6 +731,28 @@ static void ggml_backend_webgpu_report_op_profile(const webgpu_global_context & 
 }
 #endif
 
+#ifdef GGML_WEBGPU_GPU_PROFILE
+// Cumulative per-shader GPU time, so the device-side cost is visible without
+// freeing the backend (the browser keeps the device alive for the whole tab).
+static void ggml_backend_webgpu_report_gpu_profile(const webgpu_context & ctx, const char * when) {
+    if (ctx->shader_gpu_time_ms.empty()) {
+        return;
+    }
+    double total_gpu = 0.0;
+    for (const auto & kv : ctx->shader_gpu_time_ms) {
+        total_gpu += kv.second;
+    }
+    GGML_LOG_INFO("[ggml_webgpu gpu profile %s] pipelines=%llu gpu_total=%.1f ms\n", when,
+                  (unsigned long long) ctx->shader_gpu_time_ms.size(), total_gpu);
+    std::vector<std::pair<std::string, double>> rows(ctx->shader_gpu_time_ms.begin(), ctx->shader_gpu_time_ms.end());
+    std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second > b.second; });
+    for (const auto & kv : rows) {
+        GGML_LOG_INFO("ggml_webgpu gpu: %-40s %8.1f ms (%5.1f%%)\n", kv.first.c_str(), kv.second,
+                      total_gpu > 0.0 ? kv.second / total_gpu * 100.0 : 0.0);
+    }
+}
+#endif
+
 /** GGML Backend Interface */
 
 static const char * ggml_backend_webgpu_name(ggml_backend_t backend) {
@@ -3465,6 +3487,11 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
     // the backend (the browser keeps the device alive across reloads).
     if (ctx->global_ctx->op_profile_graphs % 5 == 0) {
         ggml_backend_webgpu_report_op_profile(ctx->global_ctx, "periodic");
+    }
+#endif
+#if defined(GGML_WEBGPU_GPU_PROFILE) && defined(GGML_WEBGPU_OP_PROFILE)
+    if (ctx->global_ctx->op_profile_graphs % 5 == 0) {
+        ggml_backend_webgpu_report_gpu_profile(ctx, "periodic");
     }
 #endif
 
