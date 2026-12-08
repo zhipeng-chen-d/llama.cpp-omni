@@ -33,9 +33,16 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
         let global_m = offset_m + tile_m;
         let global_k = k_outer + tile_k;
         let src0_idx = batch_offset + global_m * params.stride_01 + global_k;
+        // bf16 weights arrive as u32 words holding two values, so the word index
+        // is half the element index and the low bit picks the half.
         let src0_val = select( // taking a slight performance hit to avoid oob
+#ifdef TYPE_BF16
+            f32(0.0),
+            bf16_word_to_f32(src0[src0_idx / 2u], src0_idx & 1u),
+#else
             SRC0_TYPE(0.0),
             src0[src0_idx/VEC_SIZE],
+#endif
             global_m < params.m && global_k < params.k);
         store_shmem(SHMEM_TYPE(src0_val), elem_idx);
     }

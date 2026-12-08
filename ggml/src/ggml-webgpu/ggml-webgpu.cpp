@@ -4263,12 +4263,21 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             {
                 switch (src1->type) {
                     case GGML_TYPE_F16:
-                        supports_op |= (src0->type == GGML_TYPE_F16);
+                        // bf16 weights with f16 activations also go through the
+                        // tiled matmul; single-row shapes fall back to the CPU.
+                        supports_op |= (src0->type == GGML_TYPE_F16 ||
+                                        (src0->type == GGML_TYPE_BF16 && op->ne[1] > 1));
                         break;
                     case GGML_TYPE_F32:
                         switch (src0->type) {
                             case GGML_TYPE_F32:
                             case GGML_TYPE_F16:
+                            case GGML_TYPE_BF16:
+                                // bf16 is only handled by the tiled matmul; a
+                                // single-row result goes through mat-vec, which
+                                // has no bf16 path.
+                                supports_op = (src0->type != GGML_TYPE_BF16 || op->ne[1] > 1);
+                                break;
                             case GGML_TYPE_Q1_0:
                             case GGML_TYPE_Q4_0:
                             case GGML_TYPE_Q4_1:

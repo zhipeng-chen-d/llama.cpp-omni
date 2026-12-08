@@ -1907,6 +1907,11 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("MUL_ACC_FLOAT");
                 variant += "_f16";
                 break;
+            case GGML_TYPE_BF16:
+                // Tiled matmul handles bf16, mat-vec does not. supports_op keeps
+                // single-row bf16 matmuls on the CPU so this stays unreachable.
+                GGML_ABORT("bf16 mat-vec is not supported by the WebGPU backend");
+                break;
             default:
                 {
                     // Quantized types: use helpers but accumulate in f16
@@ -2062,6 +2067,18 @@ class ggml_webgpu_shader_lib {
                 defines.push_back("INIT_SRC0_SHMEM_FLOAT");
                 defines.push_back("INIT_SRC1_SHMEM_FLOAT");
                 variant += "_f16";
+                break;
+            case GGML_TYPE_BF16:
+                // Read as u32 words; the shader widens each half with a shift.
+                // Not vectorized, so VEC_SIZE is 1 and the word index is
+                // src0_idx / 2.
+                defines.push_back("SRC0_INNER_TYPE=u32");
+                defines.push_back("TYPE_BF16");
+                defines.push_back("FLOAT");
+                defines.push_back("MUL_ACC_FLOAT");
+                defines.push_back("INIT_SRC0_SHMEM_FLOAT");
+                defines.push_back("INIT_SRC1_SHMEM_FLOAT");
+                variant += "_bf16";
                 break;
             default:
                 {
