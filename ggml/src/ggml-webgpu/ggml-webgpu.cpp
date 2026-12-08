@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #ifdef GGML_WEBGPU_GPU_PROFILE
 #    include <iomanip>
@@ -4140,6 +4141,60 @@ static bool ggml_webgpu_supported_qtype(ggml_type type) {
     }
 }
 
+// Why a node was left to another backend. supports_op is the single gate that
+// decides GPU placement, and a bare false here is invisible from the outside —
+// the only symptom is a graph split and a slow path. Rate-limited so that a
+// graph with hundreds of rejected nodes still yields a readable log.
+static void ggml_backend_webgpu_log_unsupported(const ggml_tensor *              op,
+                                                const ggml_tensor *              src0,
+                                                const ggml_tensor *              src1,
+                                                const ggml_tensor *              src2,
+                                                ggml_backend_webgpu_device_context * ctx,
+                                                const char *                     reason) {
+    struct entry {
+        const char * op_name;
+        int          count;
+    };
+    static entry seen[32];
+    static int   n_seen = 0;
+
+    // ggml_op_name returns a pointer into a static table, so pointer identity is
+    // enough to group by op.
+    const char * op_name = ggml_op_name(op->op);
+    bool         fresh   = true;
+    for (int i = 0; i < n_seen; i++) {
+        if (seen[i].op_name == op_name) {
+            fresh = false;
+            if (++seen[i].count > 3) {
+                return;
+            }
+            break;
+        }
+    }
+    if (fresh && n_seen < 32) {
+        seen[n_seen++] = { op_name, 1 };
+    }
+
+    auto describe = [](const ggml_tensor * t, char * buf, size_t len) {
+        if (t == nullptr) {
+            snprintf(buf, len, "null");
+            return;
+        }
+        snprintf(buf, len, "%s %lldx%lldx%lldx%lld %zuB", ggml_type_name(t->type), (long long) t->ne[0],
+                 (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], ggml_nbytes(t));
+    };
+
+    char dst_desc[128], s0_desc[128], s1_desc[128], s2_desc[128];
+    describe(op, dst_desc, sizeof(dst_desc));
+    describe(src0, s0_desc, sizeof(s0_desc));
+    describe(src1, s1_desc, sizeof(s1_desc));
+    describe(src2, s2_desc, sizeof(s2_desc));
+
+    GGML_LOG_WARN("webgpu: %s not supported (%s): dst=[%s] src0=[%s] src1=[%s] src2=[%s] limit=%zu\n", op_name,
+                  reason, dst_desc, s0_desc, s1_desc, s2_desc,
+                  ctx->webgpu_global_ctx->capabilities.limits.maxStorageBufferBindingSize);
+}
+
 static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_webgpu_device_context * ctx = static_cast<ggml_backend_webgpu_device_context *>(dev->context);
 
@@ -4153,6 +4208,7 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
          ggml_nbytes(src0) > ctx->webgpu_global_ctx->capabilities.limits.maxStorageBufferBindingSize) ||
         (src1 != nullptr &&
          ggml_nbytes(src1) > ctx->webgpu_global_ctx->capabilities.limits.maxStorageBufferBindingSize)) {
+        ggml_backend_webgpu_log_unsupported(op, src0, src1, src2, ctx, "tensor larger than maxStorageBufferBindingSize");
         return false;
     }
 
@@ -4533,6 +4589,7 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
     }
 
     if (!supports_op) {
+        ggml_backend_webgpu_log_unsupported(op, src0, src1, src2, ctx, "op or operand types not supported");
         WEBGPU_LOG_DEBUG("ggml_webgpu op not supported: "
                          << ggml_op_name(op->op) << " with types dst: " << ggml_type_name(op->type)
                          << ", src0: " << (op->src[0] ? ggml_type_name(op->src[0]->type) : "null")
