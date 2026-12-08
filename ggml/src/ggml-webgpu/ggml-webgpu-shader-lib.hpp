@@ -2021,7 +2021,8 @@ class ggml_webgpu_shader_lib {
         key.src0_type                        = context.src0->type;
         key.src1_type                        = context.src1->type;
         key.vectorized                       = (context.src0->ne[0] % 4 == 0 && context.dst->ne[0] % 4 == 0 &&
-                          (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16)) ?
+                          (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16 ||
+                           context.src0->type == GGML_TYPE_BF16)) ?
                                                    1 :
                                                    0;
         key.use_subgroup_matrix              = context.supports_subgroup_matrix;
