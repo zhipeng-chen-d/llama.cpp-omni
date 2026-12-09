@@ -32,7 +32,7 @@
 #define WEBGPU_MUL_MAT_WG_SIZE_M        8
 #define WEBGPU_MUL_MAT_WG_SIZE_N        8
 #define WEBGPU_MUL_MAT_REG_TILE_K_FLOAT 8
-#define WEBGPU_MUL_MAT_REG_TILE_K_QUANT 64
+#define WEBGPU_MUL_MAT_REG_TILE_K_QUANT 32
 
 // Float (f32/f16/bf16) register tiles. Quant sources spend most of the inner
 // loop dequantising, so their 4x4 tiles keep the register count low; plain
