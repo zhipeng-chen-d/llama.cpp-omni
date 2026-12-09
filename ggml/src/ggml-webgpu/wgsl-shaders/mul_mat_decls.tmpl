@@ -12,7 +12,7 @@
 #define SRC1_TYPE vec4<SRC1_INNER_TYPE>
 
 fn store_shmem(val: vec4<f16>, idx: u32) {
-#ifdef SHMEM_CHUNKED
+#ifdef VEC_SHMEM
     // shmem is an array of 4-wide chunks in this variant, so one store covers
     // the whole step instead of four separate f16 writes.
     shmem[idx / 4u] = val;
@@ -80,31 +80,6 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
 
 #ifndef MUL_MAT_ID
 #ifdef INIT_SRC1_SHMEM_FLOAT
-#if defined(SHMEM_CHUNKED) && defined(SCALAR)
-// Chunked shared memory wants four values per store, so the scalar variant
-// pulls four neighbouring elements before writing.
-fn src1_elem(batch_offset: u32, offset_n: u32, k_outer: u32, elem_idx: u32) -> f16 {
-    let tile_n = elem_idx / TILE_K;
-    let tile_k = elem_idx % TILE_K;
-    let global_n = offset_n + tile_n;
-    let global_k = k_outer + tile_k;
-    let src1_idx = batch_offset + global_n * params.stride_11 + global_k;
-    if (global_n < params.n && global_k < params.k) {
-        return f16(src1[src1_idx]);
-    }
-    return f16(0.0);
-}
-
-fn init_shmem_src1(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u32) {
-    for (var base = thread_id * 4u; base < TILE_SRC1_SHMEM; base += TOTAL_WORKGROUP_SIZE * 4u) {
-        shmem[(TILE_SRC0_SHMEM + base) / 4u] = vec4<f16>(
-            src1_elem(batch_offset, offset_n, k_outer, base),
-            src1_elem(batch_offset, offset_n, k_outer, base + 1u),
-            src1_elem(batch_offset, offset_n, k_outer, base + 2u),
-            src1_elem(batch_offset, offset_n, k_outer, base + 3u));
-    }
-}
-#else
 fn init_shmem_src1(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u32) {
     for (var elem_idx = thread_id * VEC_SIZE; elem_idx < TILE_SRC1_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE * VEC_SIZE) {
         let tile_n = elem_idx / TILE_K;
@@ -119,7 +94,6 @@ fn init_shmem_src1(thread_id: u32, batch_offset: u32, offset_n: u32, k_outer: u3
         store_shmem(SHMEM_TYPE(src1_val), TILE_SRC0_SHMEM + elem_idx);
     }
 }
-#endif
 #endif // INIT_SRC1_SHMEM_FLOAT
 #endif
 
@@ -575,9 +549,8 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
 const BLOCK_SIZE = 256u;
 const BLOCK_SIZE_BYTES = 144u;
 
-// Decode one element of a Q4_K block. Shared by the scalar and the chunked
-// (SHMEM_CHUNKED) fillers so both paths stay bit-identical.
-fn q4_k_elem(elem_idx: u32, batch_offset: u32, offset_m: u32, k_outer: u32) -> f16 {
+fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u32) {
+    for (var elem_idx = thread_id; elem_idx < TILE_SRC0_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE) {
         let tile_m = elem_idx / TILE_K;
         let tile_k = elem_idx % TILE_K;
 
@@ -585,7 +558,8 @@ fn q4_k_elem(elem_idx: u32, batch_offset: u32, offset_m: u32, k_outer: u32) -> f
         let global_k = k_outer + tile_k;
 
         if (global_m >= params.m || global_k >= params.k) {
-            return f16(0.0);
+            shmem[elem_idx] = f16(0.0);
+            continue;
         }
 
         let block_k = global_k / BLOCK_SIZE;
@@ -638,23 +612,8 @@ fn q4_k_elem(elem_idx: u32, batch_offset: u32, offset_m: u32, k_outer: u32) -> f
         let qs_val = (q_byte >> shift) & 0xFu;
 
         let q_val = f16(qs_val) * dl - ml;
-        return q_val;
-}
-
-fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u32) {
-#ifdef SHMEM_CHUNKED
-    for (var base = thread_id * 4u; base < TILE_SRC0_SHMEM; base += TOTAL_WORKGROUP_SIZE * 4u) {
-        shmem[base / 4u] = vec4<f16>(
-            q4_k_elem(base, batch_offset, offset_m, k_outer),
-            q4_k_elem(base + 1u, batch_offset, offset_m, k_outer),
-            q4_k_elem(base + 2u, batch_offset, offset_m, k_outer),
-            q4_k_elem(base + 3u, batch_offset, offset_m, k_outer));
+        shmem[elem_idx] = q_val;
     }
-#else
-    for (var elem_idx = thread_id; elem_idx < TILE_SRC0_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE) {
-        shmem[elem_idx] = q4_k_elem(elem_idx, batch_offset, offset_m, k_outer);
-    }
-#endif
 }
 #endif // INIT_SRC0_SHMEM_Q4_K
 
@@ -746,8 +705,8 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
 const BLOCK_SIZE = 256u;
 const BLOCK_SIZE_BYTES = 210u;
 
-// Decode one element of a Q6_K block, shared by both filler loops.
-fn q6_k_elem(elem_idx: u32, batch_offset: u32, offset_m: u32, k_outer: u32) -> f16 {
+fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u32) {
+    for (var elem_idx = thread_id; elem_idx < TILE_SRC0_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE) {
         let tile_m = elem_idx / TILE_K;
         let tile_k = elem_idx % TILE_K;
 
@@ -755,7 +714,8 @@ fn q6_k_elem(elem_idx: u32, batch_offset: u32, offset_m: u32, k_outer: u32) -> f
         let global_k = k_outer + tile_k;
 
         if (global_m >= params.m || global_k >= params.k) {
-            return f16(0.0);
+            shmem[elem_idx] = f16(0.0);
+            continue;
         }
 
         let block_k = global_k / BLOCK_SIZE;
@@ -812,23 +772,8 @@ fn q6_k_elem(elem_idx: u32, batch_offset: u32, offset_m: u32, k_outer: u32) -> f
             q_val = q4;
         }
 
-        return d * f16(sc_val) * q_val;
-}
-
-fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u32) {
-#ifdef SHMEM_CHUNKED
-    for (var base = thread_id * 4u; base < TILE_SRC0_SHMEM; base += TOTAL_WORKGROUP_SIZE * 4u) {
-        shmem[base / 4u] = vec4<f16>(
-            q6_k_elem(base, batch_offset, offset_m, k_outer),
-            q6_k_elem(base + 1u, batch_offset, offset_m, k_outer),
-            q6_k_elem(base + 2u, batch_offset, offset_m, k_outer),
-            q6_k_elem(base + 3u, batch_offset, offset_m, k_outer));
+        shmem[elem_idx] = d * f16(sc_val) * q_val;
     }
-#else
-    for (var elem_idx = thread_id; elem_idx < TILE_SRC0_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE) {
-        shmem[elem_idx] = q6_k_elem(elem_idx, batch_offset, offset_m, k_outer);
-    }
-#endif
 }
 #endif // INIT_SRC0_SHMEM_Q6_K
 

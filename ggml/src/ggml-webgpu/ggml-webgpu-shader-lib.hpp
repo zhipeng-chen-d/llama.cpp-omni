@@ -2163,11 +2163,7 @@ class ggml_webgpu_shader_lib {
         if (key.vectorized && float_tiles) {
             // Keep the shared memory tile in 4-wide chunks so the inner loop
             // reads a whole k step per access.
-            defines.push_back("SHMEM_CHUNKED");
-        } else if (context.src0->type == GGML_TYPE_Q4_K || context.src0->type == GGML_TYPE_Q6_K) {
-            // K-quant blocks decode element by element; these two fillers got a
-            // chunked variant too, so they use the same inner loop.
-            defines.push_back("SHMEM_CHUNKED");
+            defines.push_back("VEC_SHMEM");
         }
 
         // Subgroup matrix specifics
