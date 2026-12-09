@@ -33,15 +33,7 @@ fn store_shmem(val: vec4<f16>, idx: u32) {
 #define SRC1_TYPE SRC1_INNER_TYPE
 
 fn store_shmem(val: f16, idx: u32) {
-#ifdef SHMEM_CHUNKED
-    // The chunked layout is only ever filled by vector stores; the scalar
-    // fillers that call this are never compiled with it. Keep a no-op body so
-    // unused call sites still type check against the vec4 array.
-    _ = val;
-    _ = idx;
-#else
     shmem[idx] = val;
-#endif
 }
 #endif // SCALAR
 
