@@ -549,63 +549,7 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
 const BLOCK_SIZE = 256u;
 const BLOCK_SIZE_BYTES = 144u;
 
-// A 32-element k group shares one (d, dmin, sc, mn) tuple: TILE_K is a multiple
-// of 32 and k_outer steps by TILE_K, so every group lands inside a single
-// sub-block. Decode the tuple once per group instead of once per element, which
-// removes the repeated unaligned scale loads from the fill path.
-const SCALE_GROUP = 32u;
-const NUM_SCALE_GROUPS = TILE_SRC0_SHMEM / SCALE_GROUP;
-
-var<workgroup> src0_scale: array<vec2<f16>, NUM_SCALE_GROUPS>;
-
-fn q4_k_scale(batch_offset: u32, offset_m: u32, k_outer: u32, group: u32) -> vec2<f16> {
-    let elem_base = group * SCALE_GROUP;
-    let global_m = offset_m + elem_base / TILE_K;
-    let global_k = k_outer + elem_base % TILE_K;
-
-    if (global_m >= params.m || global_k >= params.k) {
-        return vec2<f16>(0.0);
-    }
-
-    let block_k = global_k / BLOCK_SIZE;
-    let k_in_block = global_k % BLOCK_SIZE;
-
-    let src0_idx = batch_offset + global_m * params.stride_01 + block_k;
-    let block_byte_base = src0_idx * BLOCK_SIZE_BYTES;
-
-    let d = load_f16_at_src0(block_byte_base);
-    let dmin = load_f16_at_src0(block_byte_base + 2u);
-
-    let is = k_in_block / 32u;           // 0-7
-    let scale_base = block_byte_base + 4u;
-
-    var sc: u32;
-    var mn: u32;
-
-    if (is < 4u) {
-        let sc_byte = get_byte(load_u32_at_src0(scale_base), is % 4u);
-        let min_byte = get_byte(load_u32_at_src0(scale_base + 4), is % 4u);
-        sc = sc_byte & 63u;
-        mn = min_byte & 63u;
-    } else {
-        let sc_min_lo = get_byte(load_u32_at_src0(scale_base + 8), (is + 4u) % 4u);
-        let sc_hi = get_byte(load_u32_at_src0(scale_base), (is - 4u) % 4u);
-        let min_hi = get_byte(load_u32_at_src0(scale_base + 4), is % 4u);
-
-        sc = (sc_min_lo & 0xFu) | ((sc_hi >> 6u) << 4u);
-        mn = (sc_min_lo >> 4u) | ((min_hi >> 6u) << 4u);
-    }
-
-    return vec2<f16>(d * f16(sc), dmin * f16(mn));
-}
-
 fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u32) {
-    for (var group = thread_id; group < NUM_SCALE_GROUPS; group += TOTAL_WORKGROUP_SIZE) {
-        src0_scale[group] = q4_k_scale(batch_offset, offset_m, k_outer, group);
-    }
-
-    workgroupBarrier();
-
     for (var elem_idx = thread_id; elem_idx < TILE_SRC0_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE) {
         let tile_m = elem_idx / TILE_K;
         let tile_k = elem_idx % TILE_K;
@@ -624,21 +568,51 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
         let src0_idx = batch_offset + global_m * params.stride_01 + block_k;
         let block_byte_base = src0_idx * BLOCK_SIZE_BYTES;
 
-        let dlml = src0_scale[elem_idx / SCALE_GROUP];
+        let d = load_f16_at_src0(block_byte_base);
+        let dmin = load_f16_at_src0(block_byte_base + 2u);
 
-        // Inside one group the q word index base and the nibble shift are fixed,
-        // so only the position l within the group advances.
+        // Map k_in_block to loop structure:
+        // Outer loop over 64-element groups (alternating q_b_idx)
+        // Inner loop over 2 shifts per group
         let group_of_64 = k_in_block / 64u;  // 0-3 (maps to q_b_idx)
-        let shift = ((k_in_block % 64u) / 32u) * 4u;  // 0 or 4
-        let l = elem_idx % SCALE_GROUP;      // 0-31
+        let pos_in_64 = k_in_block % 64u;    // 0-63
+        let shift_group = pos_in_64 / 32u;   // 0 or 1
+        let l = pos_in_64 % 32u;             // 0-31
 
-        let q_idx = group_of_64 * 32u + l;
+        let q_b_idx = group_of_64 * 32u;     // 0, 32, 64, 96
+        let shift = shift_group * 4u;        // 0 or 4
+        let is = k_in_block / 32u;           // 0-7
+
+        var sc: u32;
+        var mn: u32;
+
+        let scale_base = block_byte_base + 4u;
+
+        if (is < 4u) {
+            let sc_byte = get_byte(load_u32_at_src0(scale_base), is % 4u);
+            let min_byte = get_byte(load_u32_at_src0(scale_base + 4), is % 4u);
+            sc = sc_byte & 63u;
+            mn = min_byte & 63u;
+        } else {
+            let sc_min_lo = get_byte(load_u32_at_src0(scale_base + 8), (is + 4u) % 4u);
+            let sc_hi = get_byte(load_u32_at_src0(scale_base), (is - 4u) % 4u);
+            let min_hi = get_byte(load_u32_at_src0(scale_base + 4), is % 4u);
+
+            sc = (sc_min_lo & 0xFu) | ((sc_hi >> 6u) << 4u);
+            mn = (sc_min_lo >> 4u) | ((min_hi >> 6u) << 4u);
+        }
+
+        let dl = d * f16(sc);
+        let ml = dmin * f16(mn);
+
+        let q_idx = q_b_idx + l;
         let q_packed = load_u32_at_src0(block_byte_base + 16u + 4u * (q_idx / 4u));
 
         let q_byte = get_byte(q_packed, q_idx % 4u);
         let qs_val = (q_byte >> shift) & 0xFu;
 
-        shmem[elem_idx] = f16(qs_val) * dlml.x - dlml.y;
+        let q_val = f16(qs_val) * dl - ml;
+        shmem[elem_idx] = q_val;
     }
 }
 #endif // INIT_SRC0_SHMEM_Q4_K
@@ -731,48 +705,7 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
 const BLOCK_SIZE = 256u;
 const BLOCK_SIZE_BYTES = 210u;
 
-// Same trick as Q4_K, except a 32-element group spans two sub-blocks (is = l/16),
-// so two scales are cached per group.
-const SCALE_GROUP = 32u;
-const NUM_SCALE_GROUPS = TILE_SRC0_SHMEM / SCALE_GROUP;
-
-var<workgroup> src0_scale: array<vec2<f16>, NUM_SCALE_GROUPS>;
-
-fn q6_k_scale(batch_offset: u32, offset_m: u32, k_outer: u32, group: u32) -> vec2<f16> {
-    let elem_base = group * SCALE_GROUP;
-    let global_m = offset_m + elem_base / TILE_K;
-    let global_k = k_outer + elem_base % TILE_K;
-
-    if (global_m >= params.m || global_k >= params.k) {
-        return vec2<f16>(0.0);
-    }
-
-    let block_k = global_k / BLOCK_SIZE;
-    let k_in_block = global_k % BLOCK_SIZE;
-
-    let src0_idx = batch_offset + global_m * params.stride_01 + block_k;
-    let block_byte_base = src0_idx * BLOCK_SIZE_BYTES;
-
-    let half = k_in_block / 128u;
-    let pos_in_half = k_in_block % 128u;
-    let quarter = pos_in_half / 32u;
-
-    let sc_b_idx = half * 8u;
-    let d = load_f16_at_src0(block_byte_base + 208u);
-
-    let sc0 = get_byte_i32(load_u32_at_src0(block_byte_base + 192u + sc_b_idx + quarter * 2u), 0u);
-    let sc1 = get_byte_i32(load_u32_at_src0(block_byte_base + 192u + sc_b_idx + quarter * 2u + 1u), 0u);
-
-    return vec2<f16>(d * f16(sc0), d * f16(sc1));
-}
-
 fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u32) {
-    for (var group = thread_id; group < NUM_SCALE_GROUPS; group += TOTAL_WORKGROUP_SIZE) {
-        src0_scale[group] = q6_k_scale(batch_offset, offset_m, k_outer, group);
-    }
-
-    workgroupBarrier();
-
     for (var elem_idx = thread_id; elem_idx < TILE_SRC0_SHMEM; elem_idx += TOTAL_WORKGROUP_SIZE) {
         let tile_m = elem_idx / TILE_K;
         let tile_k = elem_idx % TILE_K;
@@ -791,32 +724,42 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
         let src0_idx = batch_offset + global_m * params.stride_01 + block_k;
         let block_byte_base = src0_idx * BLOCK_SIZE_BYTES;
 
-        let dl2 = src0_scale[elem_idx / SCALE_GROUP];
-
         let half = k_in_block / 128u;
         let pos_in_half = k_in_block % 128u;
         let quarter = pos_in_half / 32u;
-        let l = elem_idx % SCALE_GROUP;      // 0-31
+        let l = pos_in_half % 32u;
 
         let ql_b_idx = half * 64u;
         let qh_b_idx = half * 32u;
+        let sc_b_idx = half * 8u;
 
         // Load only ql13 word needed
-        let ql13 = load_u32_at_src0(block_byte_base + ql_b_idx + l);
+        let ql13_flat = ql_b_idx + l;
+        let ql13 = load_u32_at_src0(block_byte_base + ql13_flat);
         let ql13_b = get_byte(ql13, 0u);
 
         // Load only ql24 word needed
-        let ql24 = load_u32_at_src0(block_byte_base + ql_b_idx + l + 32u);
+        let ql24_flat = ql_b_idx + l + 32u;
+        let ql24 = load_u32_at_src0(block_byte_base + ql24_flat);
         let ql24_b = get_byte(ql24, 0u);
 
         // Load only qh word needed
-        let qh = load_u32_at_src0(block_byte_base + 128u + qh_b_idx + l);
+        let qh_flat = qh_b_idx + l;
+        let qh = load_u32_at_src0(block_byte_base + 128u + qh_flat);
         let qh_b = get_byte(qh, 0u);
 
         let q1 = f16((ql13_b & 0xFu) | ((qh_b & 3u) << 4u)) - f16(32.0);
         let q2 = f16((ql24_b & 0xFu) | (((qh_b >> 2u) & 3u) << 4u)) - f16(32.0);
         let q3 = f16((ql13_b >> 4u) | (((qh_b >> 4u) & 3u) << 4u)) - f16(32.0);
         let q4 = f16((ql24_b >> 4u) | (((qh_b >> 6u) & 3u) << 4u)) - f16(32.0);
+
+        // Load only the scale word needed
+        let is = l / 16u;
+        let sc_idx = sc_b_idx + is + quarter * 2u;
+        let sc = load_u32_at_src0(block_byte_base + 192u + sc_idx);
+        let sc_val = get_byte_i32(sc, 0u);
+
+        let d = load_f16_at_src0(block_byte_base + 208u);
 
         var q_val: f16;
         if (quarter == 0u) {
@@ -829,9 +772,7 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
             q_val = q4;
         }
 
-        // is = l / 16 selects one of the two cached sub-block scales.
-        let dl = select(dl2.y, dl2.x, l < 16u);
-        shmem[elem_idx] = dl * q_val;
+        shmem[elem_idx] = d * f16(sc_val) * q_val;
     }
 }
 #endif // INIT_SRC0_SHMEM_Q6_K
