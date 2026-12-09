@@ -313,6 +313,10 @@ struct webgpu_context_struct {
 #endif
 
     ~webgpu_context_struct() {
+        // Release cached groups before the buffers they reference are destroyed
+        // below; the cache outlives param_arena otherwise.
+        this->bind_group_cache.clear();
+        this->bind_group_key.clear();
 #ifdef GGML_WEBGPU_GPU_PROFILE
         if (this->profile_timestamp_host_buf) {
             this->profile_timestamp_host_buf.Destroy();
