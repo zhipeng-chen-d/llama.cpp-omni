@@ -17,6 +17,7 @@
 #include <webgpu/webgpu_cpp.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -240,6 +241,13 @@ struct webgpu_global_context_struct {
     uint64_t                                          op_profile_submits = 0;
     uint64_t                                          op_profile_waits   = 0;
     double                                            op_profile_submit_ms = 0.0;
+    // Split of the per-node host cost inside build_multi. The per-op totals show
+    // an even ~7 us on every node, which points at fixed per-node overhead
+    // rather than a heavy shader, so the three suspects get their own counters.
+    double   op_build_alloc_ms    = 0.0;
+    double   op_build_bindgroup_ms = 0.0;
+    double   op_build_writebuf_ms = 0.0;
+    uint64_t op_build_nodes       = 0;
 #endif
 
     ~webgpu_global_context_struct() {
@@ -594,6 +602,10 @@ static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &       
     for (size_t i = 0; i < dispatches.size(); i++) {
         const webgpu_dispatch_desc & dispatch     = dispatches[i];
         const size_t                 param_size   = dispatch.params.size() * sizeof(uint32_t);
+
+#ifdef GGML_WEBGPU_OP_PROFILE
+        auto   build_t0 = std::chrono::high_resolution_clock::now();
+#endif
         const size_t                 param_offset = ctx->param_arena.alloc_slot(param_size);
 
         std::vector<wgpu::BindGroupEntry> entries            = dispatch.bind_group_entries;
@@ -601,6 +613,9 @@ static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &       
         entries.push_back(ggml_webgpu_make_bind_group_entry(params_binding_num, ctx->param_arena.buffer, param_offset,
                                                             ctx->param_arena.slot_size));
 
+#ifdef GGML_WEBGPU_OP_PROFILE
+        auto   build_t1 = std::chrono::high_resolution_clock::now();
+#endif
         wgpu::BindGroupDescriptor bind_group_desc;
         bind_group_desc.layout     = dispatch.pipeline.pipeline.GetBindGroupLayout(0);
         bind_group_desc.entryCount = entries.size();
@@ -608,12 +623,28 @@ static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &       
         bind_group_desc.label      = dispatch.pipeline.name.c_str();
         bind_groups.push_back(ctx->global_ctx->device.CreateBindGroup(&bind_group_desc));
         param_offsets.push_back(param_offset);
+
+#ifdef GGML_WEBGPU_OP_PROFILE
+        auto build_t2 = std::chrono::high_resolution_clock::now();
+        ctx->global_ctx->op_build_alloc_ms +=
+            std::chrono::duration<double, std::milli>(build_t1 - build_t0).count();
+        ctx->global_ctx->op_build_bindgroup_ms +=
+            std::chrono::duration<double, std::milli>(build_t2 - build_t1).count();
+        ctx->global_ctx->op_build_nodes++;
+#endif
     }
 
+#ifdef GGML_WEBGPU_OP_PROFILE
+    auto writebuf_t0 = std::chrono::high_resolution_clock::now();
+#endif
     for (size_t i = 0; i < param_offsets.size(); i++) {
         ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, param_offsets[i], dispatches[i].params.data(),
                                            dispatches[i].params.size() * sizeof(uint32_t));
     }
+#ifdef GGML_WEBGPU_OP_PROFILE
+    ctx->global_ctx->op_build_writebuf_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - writebuf_t0).count();
+#endif
 
 #ifdef GGML_WEBGPU_GPU_PROFILE
     for (size_t i = 0; i < dispatches.size(); i++) {
@@ -720,6 +751,14 @@ static void ggml_backend_webgpu_report_op_profile(const webgpu_global_context & 
                   when, (unsigned long long) gc->op_profile_graphs, (unsigned long long) gc->op_profile_nodes,
                   (unsigned long long) gc->op_profile_submits, (unsigned long long) gc->op_profile_waits, total_cpu,
                   gc->op_profile_submit_ms);
+    if (gc->op_build_nodes > 0) {
+        GGML_LOG_INFO("[ggml_webgpu build split] nodes=%llu alloc+entries=%.1f ms (%.2f us/node) bindgroup=%.1f ms "
+                      "(%.2f us/node) writebuf=%.1f ms (%.2f us/node)\n",
+                      (unsigned long long) gc->op_build_nodes, gc->op_build_alloc_ms,
+                      gc->op_build_alloc_ms / (double) gc->op_build_nodes * 1000.0, gc->op_build_bindgroup_ms,
+                      gc->op_build_bindgroup_ms / (double) gc->op_build_nodes * 1000.0, gc->op_build_writebuf_ms,
+                      gc->op_build_writebuf_ms / (double) gc->op_build_nodes * 1000.0);
+    }
     std::vector<std::pair<std::string, webgpu_global_context_struct::op_profile_entry>> rows(gc->op_profile.begin(),
                                                                                             gc->op_profile.end());
     std::sort(rows.begin(), rows.end(),
