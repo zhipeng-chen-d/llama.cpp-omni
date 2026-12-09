@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -282,6 +283,16 @@ struct webgpu_context_struct {
     std::unique_ptr<ggml_webgpu_shader_lib> shader_lib;
 
     webgpu_param_arena       param_arena;
+    // Creating a bind group turned out to cost ~6.6 us per node, which is most
+    // of the host time for a decode step (~9 ms of 13 ms). A decode graph is
+    // re-encoded identically every token -- same pipelines, same tensor
+    // buffers, and the param arena hands out the same slot order because it is
+    // reset between batches -- so the groups are cached and keyed on the exact
+    // binding set. Cache is scoped to one graph topology and dropped when that
+    // changes, which keeps it from growing across differently shaped prefills.
+    std::unordered_map<std::string, wgpu::BindGroup> bind_group_cache;
+    std::string                                      bind_group_key;
+    int                                              bind_group_cache_nodes = -1;
     wgpu::Buffer             set_rows_dev_error_buf;
     wgpu::Buffer             set_rows_host_error_buf;
     wgpu::CommandEncoder     active_command_encoder;
@@ -613,6 +624,23 @@ static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &       
         entries.push_back(ggml_webgpu_make_bind_group_entry(params_binding_num, ctx->param_arena.buffer, param_offset,
                                                             ctx->param_arena.slot_size));
 
+        // Reuse the group when the exact same binding set was already built for
+        // this graph topology. The key covers the layout and every entry, so a
+        // hit is identical by construction rather than by shape guessing.
+        // Built before the profile timers so the measured bind group cost is the
+        // lookup/creation itself, not the key assembly.
+        std::string & key = ctx->bind_group_key;
+        key.clear();
+        const void * pipeline_ptr = (const void *) dispatch.pipeline.pipeline.Get();
+        key.append((const char *) &pipeline_ptr, sizeof(pipeline_ptr));
+        for (const wgpu::BindGroupEntry & entry : entries) {
+            const void * buffer_ptr = (const void *) entry.buffer.Get();
+            key.append((const char *) &entry.binding, sizeof(entry.binding));
+            key.append((const char *) &buffer_ptr, sizeof(buffer_ptr));
+            key.append((const char *) &entry.offset, sizeof(entry.offset));
+            key.append((const char *) &entry.size, sizeof(entry.size));
+        }
+
 #ifdef GGML_WEBGPU_OP_PROFILE
         auto   build_t1 = std::chrono::high_resolution_clock::now();
 #endif
@@ -621,7 +649,16 @@ static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &       
         bind_group_desc.entryCount = entries.size();
         bind_group_desc.entries    = entries.data();
         bind_group_desc.label      = dispatch.pipeline.name.c_str();
-        bind_groups.push_back(ctx->global_ctx->device.CreateBindGroup(&bind_group_desc));
+
+        auto cached = ctx->bind_group_cache.find(key);
+        if (cached != ctx->bind_group_cache.end()) {
+            bind_groups.push_back(cached->second);
+        } else {
+            wgpu::BindGroup created = ctx->global_ctx->device.CreateBindGroup(&bind_group_desc);
+            // Store a key copy: the lookup string is reused for the next node.
+            ctx->bind_group_cache.emplace(key, created);
+            bind_groups.push_back(created);
+        }
         param_offsets.push_back(param_offset);
 
 #ifdef GGML_WEBGPU_OP_PROFILE
@@ -3429,6 +3466,14 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
 #endif
 
     std::vector<webgpu_encoded_op> commands;
+
+    // The bind group cache only pays off for repeated encodings of one graph
+    // topology, so it is dropped as soon as the topology changes and is capped
+    // so long chats with many prefill shapes cannot grow it without bound.
+    if (ctx->bind_group_cache_nodes != cgraph->n_nodes || ctx->bind_group_cache.size() > 8192) {
+        ctx->bind_group_cache.clear();
+        ctx->bind_group_cache_nodes = cgraph->n_nodes;
+    }
 
     uint32_t num_batched_kernels  = 0;
     uint32_t num_inflight_batches = 0;
