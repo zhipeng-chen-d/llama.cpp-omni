@@ -40,8 +40,8 @@
 // a deeper K step cut those loads and barriers by roughly four times.
 #define WEBGPU_MUL_MAT_REG_FLOAT_TILE_M    8
 #define WEBGPU_MUL_MAT_REG_FLOAT_TILE_N    8
-#define WEBGPU_MUL_MAT_REG_FLOAT_WG_SIZE_M 16
-#define WEBGPU_MUL_MAT_REG_FLOAT_WG_SIZE_N 8
+#define WEBGPU_MUL_MAT_REG_FLOAT_WG_SIZE_M 8
+#define WEBGPU_MUL_MAT_REG_FLOAT_WG_SIZE_N 16
 #define WEBGPU_MUL_MAT_REG_FLOAT_TILE_K    32
 
 // Subgroup matrix parameters
@@ -2159,6 +2159,12 @@ class ggml_webgpu_shader_lib {
         // Tiles
         defines.push_back("TILE_M=" + std::to_string(tile_m) + "u");
         defines.push_back("TILE_N=" + std::to_string(tile_n) + "u");
+
+        if (key.vectorized && float_tiles) {
+            // Keep the shared memory tile in 4-wide chunks so the inner loop
+            // reads a whole k step per access.
+            defines.push_back("VEC_SHMEM");
+        }
 
         // Subgroup matrix specifics
         if (key.use_subgroup_matrix) {

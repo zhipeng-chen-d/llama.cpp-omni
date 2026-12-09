@@ -12,10 +12,16 @@
 #define SRC1_TYPE vec4<SRC1_INNER_TYPE>
 
 fn store_shmem(val: vec4<f16>, idx: u32) {
+#ifdef VEC_SHMEM
+    // shmem is an array of 4-wide chunks in this variant, so one store covers
+    // the whole step instead of four separate f16 writes.
+    shmem[idx / 4u] = val;
+#else
     shmem[idx] = val.x;
     shmem[idx + 1] = val.y;
     shmem[idx + 2] = val.z;
     shmem[idx + 3] = val.w;
+#endif
 }
 #endif // VEC
 
