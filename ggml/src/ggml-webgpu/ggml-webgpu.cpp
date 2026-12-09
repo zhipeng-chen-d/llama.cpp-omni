@@ -16,10 +16,12 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 #ifdef GGML_WEBGPU_OP_PROFILE
 #    include <algorithm>
 #    include <chrono>
@@ -274,6 +276,12 @@ struct webgpu_context_struct {
     std::unique_ptr<ggml_webgpu_shader_lib> shader_lib;
 
     webgpu_param_arena       param_arena;
+    // Host-side mirror of the parameter arena. Every kernel used to upload its
+    // own uniform slice with a separate queue.WriteBuffer, which in the browser
+    // is one IPC round trip per kernel -- 900+ per decoded token. Kernels now
+    // stage their params here and a single write covers the whole batch.
+    std::vector<uint32_t> param_staging;
+    size_t                param_staging_bytes_used = 0;
     wgpu::Buffer             set_rows_dev_error_buf;
     wgpu::Buffer             set_rows_host_error_buf;
     wgpu::CommandEncoder     active_command_encoder;
@@ -555,6 +563,14 @@ static void ggml_backend_webgpu_map_buffer(webgpu_global_context & ctx,
 static void ggml_backend_webgpu_submit_commands(webgpu_context &          ctx,
                                                 const wgpu::CommandBuffer commands,
                                                 uint32_t &                num_inflight_batches) {
+    // One write covers every kernel encoded since the last flush; queue writes
+    // are ordered against the submit that follows them.
+    if (ctx->param_staging_bytes_used > 0) {
+        ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, 0, ctx->param_staging.data(),
+                                           ctx->param_staging_bytes_used);
+        ctx->param_staging_bytes_used = 0;
+    }
+
     if (num_inflight_batches >= ctx->global_ctx->max_inflight_batches) {
         ggml_backend_webgpu_wait_queue(ctx->global_ctx);
         num_inflight_batches = 0;
@@ -588,7 +604,6 @@ static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &       
                                                          const std::vector<webgpu_dispatch_desc> & dispatches) {
     webgpu_encoded_op            result = {};
     std::vector<wgpu::BindGroup> bind_groups;
-    std::vector<size_t>          param_offsets;
     result.num_kernels = dispatches.size();
 
     for (size_t i = 0; i < dispatches.size(); i++) {
@@ -607,12 +622,13 @@ static webgpu_encoded_op ggml_backend_webgpu_build_multi(webgpu_context &       
         bind_group_desc.entries    = entries.data();
         bind_group_desc.label      = dispatch.pipeline.name.c_str();
         bind_groups.push_back(ctx->global_ctx->device.CreateBindGroup(&bind_group_desc));
-        param_offsets.push_back(param_offset);
-    }
 
-    for (size_t i = 0; i < param_offsets.size(); i++) {
-        ctx->global_ctx->queue.WriteBuffer(ctx->param_arena.buffer, param_offsets[i], dispatches[i].params.data(),
-                                           dispatches[i].params.size() * sizeof(uint32_t));
+        // Stage instead of uploading: one queue.WriteBuffer per batch at submit
+        // time. Slots are handed out contiguously, so a single write from offset
+        // zero covers every kernel encoded since the last flush.
+        GGML_ASSERT(param_offset + param_size <= ctx->param_staging.size() * sizeof(uint32_t));
+        std::memcpy(ctx->param_staging.data() + param_offset / sizeof(uint32_t), dispatch.params.data(), param_size);
+        ctx->param_staging_bytes_used = std::max(ctx->param_staging_bytes_used, param_offset + param_size);
     }
 
 #ifdef GGML_WEBGPU_GPU_PROFILE
@@ -4163,6 +4179,9 @@ static webgpu_context initialize_webgpu_context(ggml_backend_dev_t dev) {
         webgpu_ctx->global_ctx->device, WEBGPU_PARAMS_BUF_SIZE_BYTES,
         webgpu_ctx->global_ctx->command_submit_batch_size + WEBGPU_NUM_PARAM_SLOT_SAFETY_MARGIN,
         webgpu_ctx->global_ctx->capabilities.limits.minUniformBufferOffsetAlignment);
+    webgpu_ctx->param_staging.assign(webgpu_ctx->param_arena.slot_stride * webgpu_ctx->param_arena.slot_count /
+                                         sizeof(uint32_t),
+                                     0u);
     ggml_webgpu_create_buffer(webgpu_ctx->global_ctx->device, webgpu_ctx->set_rows_dev_error_buf,
                               WEBGPU_SET_ROWS_ERROR_BUF_SIZE_BYTES,
                               wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc, "set_rows_dev_error_buf");
