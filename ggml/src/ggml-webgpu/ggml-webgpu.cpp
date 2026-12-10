@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iostream>
 #ifdef GGML_WEBGPU_OP_PROFILE
 #    include <algorithm>
 #    include <chrono>
@@ -789,34 +790,43 @@ static void ggml_backend_webgpu_buffer_memset(webgpu_global_context & ctx,
 
 #ifdef GGML_WEBGPU_OP_PROFILE
 // Cumulative per-op view of where the host spends its time encoding a graph.
+// Printed through std::cout, not GGML_LOG_INFO: the wasm glue only forwards log
+// lines that arrive through the llama log tee, and the op summary never showed
+// up there even with log_level=DEBUG. stdout already works for the GPU profile,
+// so use the same channel and stop guessing.
 static void ggml_backend_webgpu_report_op_profile(const webgpu_global_context & gc, const char * when) {
     double total_cpu = 0.0;
     for (const auto & kv : gc->op_profile) {
         total_cpu += kv.second.cpu_ms;
     }
-    GGML_LOG_INFO("[ggml_webgpu op profile %s] graphs=%llu nodes=%llu submits=%llu waits=%llu encode_total=%.1f ms "
-                  "wait_total=%.1f ms\n",
-                  when, (unsigned long long) gc->op_profile_graphs, (unsigned long long) gc->op_profile_nodes,
-                  (unsigned long long) gc->op_profile_submits, (unsigned long long) gc->op_profile_waits, total_cpu,
-                  gc->op_profile_submit_ms);
+    std::cout << "[ggml_webgpu op profile " << when << "] graphs=" << gc->op_profile_graphs
+              << " nodes=" << gc->op_profile_nodes << " submits=" << gc->op_profile_submits
+              << " waits=" << gc->op_profile_waits << " encode_total=" << total_cpu << " ms"
+              << " wait_total=" << gc->op_profile_submit_ms << " ms\n";
     if (gc->op_build_nodes > 0) {
-        GGML_LOG_INFO("[ggml_webgpu build split] nodes=%llu alloc+entries=%.1f ms (%.2f us/node) bindgroup=%.1f ms "
-                      "(%.2f us/node) writebuf=%.1f ms (%.2f us/node)\n",
-                      (unsigned long long) gc->op_build_nodes, gc->op_build_alloc_ms,
-                      gc->op_build_alloc_ms / (double) gc->op_build_nodes * 1000.0, gc->op_build_bindgroup_ms,
-                      gc->op_build_bindgroup_ms / (double) gc->op_build_nodes * 1000.0, gc->op_build_writebuf_ms,
-                      gc->op_build_writebuf_ms / (double) gc->op_build_nodes * 1000.0);
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "[ggml_webgpu build split] nodes=%llu alloc+entries=%.1f ms (%.2f us/node) bindgroup=%.1f ms "
+                 "(%.2f us/node) writebuf=%.1f ms (%.2f us/node)\n",
+                 (unsigned long long) gc->op_build_nodes, gc->op_build_alloc_ms,
+                 gc->op_build_alloc_ms / (double) gc->op_build_nodes * 1000.0, gc->op_build_bindgroup_ms,
+                 gc->op_build_bindgroup_ms / (double) gc->op_build_nodes * 1000.0, gc->op_build_writebuf_ms,
+                 gc->op_build_writebuf_ms / (double) gc->op_build_nodes * 1000.0);
+        std::cout << buf;
     }
     std::vector<std::pair<std::string, webgpu_global_context_struct::op_profile_entry>> rows(gc->op_profile.begin(),
                                                                                             gc->op_profile.end());
     std::sort(rows.begin(), rows.end(),
               [](const auto & a, const auto & b) { return a.second.cpu_ms > b.second.cpu_ms; });
     for (const auto & kv : rows) {
-        GGML_LOG_INFO("ggml_webgpu: %-20s n=%-6llu kernels=%-6llu cpu=%8.1f ms (%5.1f%%) avg=%7.3f ms/op\n", kv.first.c_str(),
-                      (unsigned long long) kv.second.count, (unsigned long long) kv.second.kernels, kv.second.cpu_ms,
-                      total_cpu > 0.0 ? kv.second.cpu_ms / total_cpu * 100.0 : 0.0,
-                      kv.second.count > 0 ? kv.second.cpu_ms / (double) kv.second.count : 0.0);
+        char buf[256];
+        snprintf(buf, sizeof(buf), "ggml_webgpu: %-20s n=%-6llu kernels=%-6llu cpu=%8.1f ms (%5.1f%%) avg=%7.3f ms/op\n",
+                 kv.first.c_str(), (unsigned long long) kv.second.count, (unsigned long long) kv.second.kernels,
+                 kv.second.cpu_ms, total_cpu > 0.0 ? kv.second.cpu_ms / total_cpu * 100.0 : 0.0,
+                 kv.second.count > 0 ? kv.second.cpu_ms / (double) kv.second.count : 0.0);
+        std::cout << buf;
     }
+    std::cout.flush();
 }
 #endif
 
@@ -3591,8 +3601,10 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
 
 #ifdef GGML_WEBGPU_OP_PROFILE
     // Also dump periodically so the numbers survive a session that never frees
-    // the backend (the browser keeps the device alive across reloads).
-    if (ctx->global_ctx->op_profile_graphs % 5 == 0) {
+    // the backend (the browser keeps the device alive across reloads). The first
+    // few graphs print unconditionally: a run that only ever encodes a handful
+    // of graphs would otherwise fall through the modulo check entirely.
+    if (ctx->global_ctx->op_profile_graphs <= 3 || ctx->global_ctx->op_profile_graphs % 5 == 0) {
         ggml_backend_webgpu_report_op_profile(ctx->global_ctx, "periodic");
     }
 #endif
