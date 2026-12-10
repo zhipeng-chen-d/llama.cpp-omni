@@ -2857,6 +2857,13 @@ class ggml_webgpu_shader_lib {
             defines.push_back("KV_STAGE_STRIDE=" + std::to_string(std::max(key.head_dim_qk, key.head_dim_v)));
             variant += "_tile_sg" + std::to_string(context.min_subgroup_size) + "_" +
                        std::to_string(context.max_subgroup_size);
+            // With f16 K/V in shared memory the score dot can stay in f16 end to
+            // end instead of widening both sides to f32. Only the per-chunk
+            // product is rounded; the running sum across chunks is still f32.
+            if (key.kv_type == GGML_TYPE_F16) {
+                defines.push_back("F16_DOT");
+                variant += "_f16dot";
+            }
         } else {
             defines.push_back(std::string("SG_MAT_M=") + std::to_string(context.sg_mat_m));
             defines.push_back(std::string("SG_MAT_N=") + std::to_string(context.sg_mat_n));
