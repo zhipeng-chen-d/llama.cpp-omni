@@ -214,6 +214,12 @@ struct webgpu_global_context_struct {
 
     std::string vendor;
 
+    // Bumped whenever a storage buffer is created or destroyed. Bind groups
+    // captured pointers to those buffers; a fresh buffer can land on a recycled
+    // address, so the bind group cache invalidates itself whenever this counter
+    // moves. Nothing changes during decode, so caching still pays off there.
+    uint64_t buffer_generation = 0;
+
     // TODO: We should rework the CPU profiling time handling to make it more useful. ref: https://github.com/ggml-org/llama.cpp/pull/22050
 #ifdef GGML_WEBGPU_CPU_PROFILE
     // Profiling: labeled CPU time in ms (total)
@@ -292,7 +298,8 @@ struct webgpu_context_struct {
     // changes, which keeps it from growing across differently shaped prefills.
     std::unordered_map<std::string, wgpu::BindGroup> bind_group_cache;
     std::string                                      bind_group_key;
-    int                                              bind_group_cache_nodes = -1;
+    int                                              bind_group_cache_nodes      = -1;
+    uint64_t                                         bind_group_cache_generation = 0;
     wgpu::Buffer             set_rows_dev_error_buf;
     wgpu::Buffer             set_rows_host_error_buf;
     wgpu::CommandEncoder     active_command_encoder;
@@ -3473,10 +3480,14 @@ static ggml_status ggml_backend_webgpu_graph_compute(ggml_backend_t backend, str
 
     // The bind group cache only pays off for repeated encodings of one graph
     // topology, so it is dropped as soon as the topology changes and is capped
-    // so long chats with many prefill shapes cannot grow it without bound.
-    if (ctx->bind_group_cache_nodes != cgraph->n_nodes || ctx->bind_group_cache.size() > 8192) {
+    // so long chats with many prefill shapes cannot grow it without bound. It is
+    // also dropped whenever a storage buffer came or went: cached groups hold
+    // buffer pointers, and a recycled address would make them silently stale.
+    if (ctx->bind_group_cache_nodes != cgraph->n_nodes || ctx->bind_group_cache.size() > 8192 ||
+        ctx->bind_group_cache_generation != ctx->global_ctx->buffer_generation) {
         ctx->bind_group_cache.clear();
-        ctx->bind_group_cache_nodes = cgraph->n_nodes;
+        ctx->bind_group_cache_nodes      = cgraph->n_nodes;
+        ctx->bind_group_cache_generation = ctx->global_ctx->buffer_generation;
     }
 
     uint32_t num_batched_kernels  = 0;
@@ -3706,6 +3717,11 @@ static void ggml_backend_webgpu_buffer_free_buffer(ggml_backend_buffer_t buffer)
     ggml_backend_webgpu_buffer_context * ctx = static_cast<ggml_backend_webgpu_buffer_context *>(buffer->context);
     if (ctx != nullptr && ctx->buffer != nullptr) {
         ctx->buffer.Destroy();
+        // The address can be handed to the next allocation, so anything cached
+        // against this buffer must not be reused.
+        if (ctx->global_ctx) {
+            ctx->global_ctx->buffer_generation++;
+        }
         delete ctx;
     }
 }
@@ -3875,6 +3891,10 @@ static ggml_backend_buffer_t ggml_backend_webgpu_buffer_type_alloc_buffer(ggml_b
 
     ggml_backend_webgpu_buffer_context * buf_ctx =
         new ggml_backend_webgpu_buffer_context(buf, buf_name, ctx->webgpu_global_ctx);
+
+    // New storage may reuse a previously freed address, which would make cached
+    // bind groups stale, so every allocation retires the cache.
+    ctx->webgpu_global_ctx->buffer_generation++;
 
     return ggml_backend_buffer_init(buft, ggml_backend_webgpu_buffer_interface, buf_ctx, size);
 }
