@@ -221,6 +221,14 @@ struct webgpu_global_context_struct {
     // moves. Nothing changes during decode, so caching still pays off there.
     uint64_t buffer_generation = 0;
 
+#ifdef GGML_WEBGPU_HOG_MB
+    // Instrumentation (see GGML_WEBGPU_HOG_MB in CMakeLists): a plain storage
+    // buffer that is never bound to any pipeline. If a resident vision
+    // projector only slows the text graph because it eats device memory, this
+    // dummy reservation has to slow it down by the same amount.
+    wgpu::Buffer hog_buf;
+#endif
+
     // TODO: We should rework the CPU profiling time handling to make it more useful. ref: https://github.com/ggml-org/llama.cpp/pull/22050
 #ifdef GGML_WEBGPU_CPU_PROFILE
     // Profiling: labeled CPU time in ms (total)
@@ -4265,6 +4273,25 @@ static bool create_webgpu_device(ggml_backend_webgpu_reg_context * ctx) {
                               WEBGPU_PARAMS_BUF_SIZE_BYTES, wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Uniform,
                               "memset_params_buf");
     ctx->webgpu_global_ctx->queue = ctx->webgpu_global_ctx->device.GetQueue();
+
+#ifdef GGML_WEBGPU_HOG_MB
+    {
+        const size_t hog_bytes = (size_t) GGML_WEBGPU_HOG_MB * 1024ull * 1024ull;
+        if (hog_bytes > 0) {
+            ggml_webgpu_create_buffer(ctx->webgpu_global_ctx->device, ctx->webgpu_global_ctx->hog_buf, hog_bytes,
+                                      wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, "hog_buf");
+            // Touch every page so the driver has to back the whole range with
+            // real device memory instead of deferring the allocation.
+            std::vector<uint8_t> zeros(1024 * 1024, 0);
+            for (size_t off = 0; off < hog_bytes; off += zeros.size()) {
+                const size_t n = std::min(zeros.size(), hog_bytes - off);
+                ctx->webgpu_global_ctx->queue.WriteBuffer(ctx->webgpu_global_ctx->hog_buf, off, zeros.data(), n);
+            }
+            ctx->webgpu_global_ctx->queue.Submit(0, nullptr);
+            GGML_LOG_INFO("ggml_webgpu: HOG reserved %zu MiB of device memory\n", hog_bytes / (1024ull * 1024ull));
+        }
+    }
+#endif
 
     GGML_LOG_INFO(
         "ggml_webgpu: adapter_info: vendor_id: %u | vendor: %s | architecture: %s | device_id: %u | name: %s | "

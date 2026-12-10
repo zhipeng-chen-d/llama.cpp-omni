@@ -81,5 +81,13 @@ if (GGML_WEBGPU_OP_PROFILE)
     target_compile_definitions(ggml-webgpu PRIVATE GGML_WEBGPU_OP_PROFILE=1)
 endif()
 
+# Instrumentation: park N MiB of device memory for the lifetime of the device.
+# Used to tell "a resident second context only costs bytes" apart from "a
+# resident second context costs something else" without loading a real model.
+set(GGML_WEBGPU_HOG_MB "" CACHE STRING "MiB of device memory to park at device init (diagnostic builds only)")
+if (GGML_WEBGPU_HOG_MB)
+    target_compile_definitions(ggml-webgpu PRIVATE GGML_WEBGPU_HOG_MB=${GGML_WEBGPU_HOG_MB})
+endif()
+
 target_include_directories(ggml-webgpu PRIVATE ${SHADER_OUTPUT_DIR})
 target_link_libraries(ggml-webgpu PRIVATE ${DawnWebGPU_TARGET})
