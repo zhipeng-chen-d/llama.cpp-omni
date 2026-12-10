@@ -659,7 +659,13 @@ struct ggml_webgpu_flash_attn_decisions {
 };
 
 inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_TILE_KV_VEC_WIDTH = 4u;
-inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE       = 4u;
+// Number of query rows a workgroup handles in the tiled flash attention path.
+// Each subgroup owns one row, so the workgroup needs Q_TILE subgroups and the
+// size is bounded by maxComputeInvocationsPerWorkgroup / maxSubgroupSize. On a
+// device with 128-wide subgroups that caps this at 8; raising it halves the
+// number of workgroups that each stream the whole KV prefix, which is the
+// dominant traffic for the vision tower (head_dim 72, seq ~1k).
+inline constexpr uint32_t GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE       = 8u;
 
 inline uint32_t ggml_webgpu_flash_attn_pick_vec_ne(const ggml_webgpu_flash_attn_pipeline_key & key) {
     if (key.path != GGML_WEBGPU_FLASH_ATTN_PATH_VEC || key.kv_type != GGML_TYPE_F16 ||
