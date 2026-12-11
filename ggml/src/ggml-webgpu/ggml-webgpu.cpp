@@ -3744,6 +3744,11 @@ static ggml_backend_i ggml_backend_webgpu_i = {
 
 /* GGML Backend Buffer Interface */
 
+// Device-memory self-accounting (defined below, next to the buffer type
+// interface). Declared here because buffer freeing uses them.
+static void ggml_webgpu_account_alloc(webgpu_global_context & ctx, size_t bytes);
+static void ggml_webgpu_account_free(webgpu_global_context & ctx, size_t bytes);
+
 static void ggml_backend_webgpu_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_webgpu_buffer_context * ctx = static_cast<ggml_backend_webgpu_buffer_context *>(buffer->context);
     if (ctx != nullptr && ctx->buffer != nullptr) {
