@@ -221,6 +221,17 @@ struct webgpu_global_context_struct {
     // moves. Nothing changes during decode, so caching still pays off there.
     uint64_t buffer_generation = 0;
 
+    // Self-accounting of device memory. WebGPU has no way to ask how much VRAM is
+    // actually free (gpuweb#5505), so maxBufferSize is all the adapter can report ¡ª
+    // it says nothing about what this process already took, or what other tabs and
+    // native programs are holding. Tracking our own allocations at least makes
+    // "how much are *we* using" observable, and lets us warn before the driver
+    // silently degrades or drops the device outright.
+    std::atomic<size_t> allocated_bytes{0};
+    std::atomic<size_t> peak_bytes{0};
+    // Warn once per threshold crossing instead of on every allocation.
+    std::atomic<bool>   warned_high{false};
+
 #ifdef GGML_WEBGPU_HOG_MB
     // Instrumentation (see GGML_WEBGPU_HOG_MB in CMakeLists): a plain storage
     // buffer that is never bound to any pipeline. If a resident vision
@@ -3741,6 +3752,8 @@ static void ggml_backend_webgpu_buffer_free_buffer(ggml_backend_buffer_t buffer)
         // against this buffer must not be reused.
         if (ctx->global_ctx) {
             ctx->global_ctx->buffer_generation++;
+            // Undo the allocation counted in buffer_type_alloc_buffer (same padding).
+            ggml_webgpu_account_free(ctx->global_ctx, ROUNDUP_POW2(buffer->size, WEBGPU_STORAGE_BUF_BINDING_MULT));
         }
         delete ctx;
     }
@@ -3896,6 +3909,49 @@ static const char * ggml_backend_webgpu_buffer_type_get_name(ggml_backend_buffer
     return ctx->device_name.c_str();
 }
 
+// Device-memory self-accounting. See webgpu_global_ctx::allocated_bytes: WebGPU
+// cannot report free VRAM, so this only counts what *we* allocated on this device.
+static void ggml_webgpu_account_alloc(webgpu_global_context & ctx, size_t bytes) {
+    if (!ctx) {
+        return;
+    }
+    const size_t now = ctx->allocated_bytes.fetch_add(bytes) + bytes;
+    size_t       peak = ctx->peak_bytes.load();
+    while (now > peak && !ctx->peak_bytes.compare_exchange_weak(peak, now)) {
+    }
+#ifdef GGML_WEBGPU_MEM_WARN_MB
+    // Opt-in threshold (see CMakeLists). It is a measured number, not something the
+    // adapter reports: on the test machine the border where the driver starts
+    // degrading sits well below the adapter's maxBufferSize.
+    const size_t warn_at = (size_t) GGML_WEBGPU_MEM_WARN_MB * 1024ull * 1024ull;
+    if (warn_at > 0 && now > warn_at && !ctx->warned_high.exchange(true)) {
+        GGML_LOG_WARN("ggml_webgpu: this device now holds %.1f MiB of our allocations "
+                      "(warning threshold %.1f MiB). Other pages and native programs are not counted; "
+                      "past this point the driver may slow down or drop the device.\n",
+                      now / 1048576.0, warn_at / 1048576.0);
+    }
+#else
+    (void) ctx->warned_high;
+#endif
+    GGML_LOG_DEBUG("ggml_webgpu: device memory now %.1f MiB (peak %.1f MiB)\n", now / 1048576.0, peak / 1048576.0);
+}
+
+static void ggml_webgpu_account_free(webgpu_global_context & ctx, size_t bytes) {
+    if (!ctx) {
+        return;
+    }
+    const size_t prev = ctx->allocated_bytes.fetch_sub(bytes);
+    GGML_ASSERT(prev >= bytes);
+    if (prev == bytes) {
+        // Back to zero (model unloaded): report what this session peaked at and
+        // let the warning fire again next time.
+        ctx->warned_high = false;
+        GGML_LOG_INFO("ggml_webgpu: all device memory released; peak this session was %.1f MiB\n",
+                      ctx->peak_bytes.load() / 1048576.0);
+    }
+    GGML_LOG_DEBUG("ggml_webgpu: device memory now %.1f MiB\n", (prev - bytes) / 1048576.0);
+}
+
 static ggml_backend_buffer_t ggml_backend_webgpu_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
                                                                           size_t                     size) {
     static std::atomic<int> buffer_count;
@@ -3905,7 +3961,8 @@ static ggml_backend_buffer_t ggml_backend_webgpu_buffer_type_alloc_buffer(ggml_b
 
     ggml_backend_webgpu_device_context * ctx = static_cast<ggml_backend_webgpu_device_context *>(buft->device->context);
     wgpu::Buffer                         buf;
-    ggml_webgpu_create_buffer(ctx->webgpu_global_ctx->device, buf, ROUNDUP_POW2(size, WEBGPU_STORAGE_BUF_BINDING_MULT),
+    const size_t                         padded_size = ROUNDUP_POW2(size, WEBGPU_STORAGE_BUF_BINDING_MULT);
+    ggml_webgpu_create_buffer(ctx->webgpu_global_ctx->device, buf, padded_size,
                               wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst,
                               buf_name.c_str());
 
@@ -3915,6 +3972,8 @@ static ggml_backend_buffer_t ggml_backend_webgpu_buffer_type_alloc_buffer(ggml_b
     // New storage may reuse a previously freed address, which would make cached
     // bind groups stale, so every allocation retires the cache.
     ctx->webgpu_global_ctx->buffer_generation++;
+
+    ggml_webgpu_account_alloc(ctx->webgpu_global_ctx, padded_size);
 
     return ggml_backend_buffer_init(buft, ggml_backend_webgpu_buffer_interface, buf_ctx, size);
 }
@@ -4084,8 +4143,20 @@ static void ggml_backend_webgpu_device_get_memory(ggml_backend_dev_t dev, size_t
         max_buffer_size = max_ptr_size;
     }
 #endif
-    *free  = static_cast<size_t>(max_buffer_size);
     *total = static_cast<size_t>(max_buffer_size);
+#ifdef GGML_WEBGPU_REPORT_USED
+    // Opt-in: subtract what this backend already allocated. Off by default because
+    // llama.cpp uses `free` to decide whether more layers fit on the GPU, and an
+    // under-reported value makes it conclude mid-load that the model does not fit
+    // and fall back to CPU ¡ª which on wasm is orders of magnitude slower. The
+    // adapter cannot give a true number anyway (gpuweb#5505), so a guessed "free"
+    // is worse than an honest "unknown".
+    const size_t used = ctx->webgpu_global_ctx->allocated_bytes.load();
+    *free = used < max_buffer_size ? static_cast<size_t>(max_buffer_size) - used : 0;
+#else
+    GGML_UNUSED(ctx);
+    *free = static_cast<size_t>(max_buffer_size);
+#endif
 }
 
 static enum ggml_backend_dev_type ggml_backend_webgpu_device_get_type(ggml_backend_dev_t dev) {
@@ -4425,7 +4496,7 @@ static bool ggml_webgpu_supported_qtype(ggml_type type) {
 }
 
 // Why a node was left to another backend. supports_op is the single gate that
-// decides GPU placement, and a bare false here is invisible from the outside â€”
+// decides GPU placement, and a bare false here is invisible from the outside ¡ª
 // the only symptom is a graph split and a slow path. Rate-limited so that a
 // graph with hundreds of rejected nodes still yields a readable log.
 static void ggml_backend_webgpu_log_unsupported(const ggml_tensor *              op,
